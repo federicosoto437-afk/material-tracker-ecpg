@@ -1,0 +1,50 @@
+1
+2
+CEM-50
+3
+BLK-15
+Block de concreto 15 cm
+pieza
+1000
+2
+Patio de block
+3
+BLK-15
+Block repetido
+pieza
+5
+1
+
+3
+GRA-20
+Grava 3/4
+m3
+-5
+1
+
+3
+TAB-01
+Tabique rojo
+pieza
+200
+9
+
+4
+BLK-15
+850
+1
+Pasillo 4 - Estante B
+2
+BLK-15
+4
+NO-EXISTE
+5
+BLK-15
+n
+5
+BLK-15
+s
+2
+BLK-15
+1
+0

@@ -1,0 +1,386 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+EXEC SQL INCLUDE sqlca;
+
+static const char *variable(const char *nombre, const char *por_defecto)
+{
+    const char *valor = getenv(nombre);
+    return (valor && *valor) ? valor : por_defecto;
+}
+
+static int leer_linea(const char *mensaje, char *destino, size_t tamano)
+{
+    printf("%s", mensaje);
+    fflush(stdout);
+    if (!fgets(destino, (int) tamano, stdin)) {
+        destino[0] = '\0';
+        return 0;
+    }
+    if (!strchr(destino, '\n')) {
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF) {
+        }
+    }
+    destino[strcspn(destino, "\r\n")] = '\0';
+    return 1;
+}
+
+static int convertir_entero(const char *texto, int *valor)
+{
+    char *fin;
+    long numero = strtol(texto, &fin, 10);
+    if (texto[0] == '\0' || *fin != '\0')
+        return 0;
+    *valor = (int) numero;
+    return 1;
+}
+
+static int convertir_decimal(const char *texto, double *valor)
+{
+    char *fin;
+    double numero = strtod(texto, &fin);
+    if (texto[0] == '\0' || *fin != '\0')
+        return 0;
+    *valor = numero;
+    return 1;
+}
+
+static int fallo(const char *accion)
+{
+    if (sqlca.sqlcode >= 0)
+        return 0;
+    if (strncmp(sqlca.sqlstate, "23505", 5) == 0)
+        printf("No se pudo %s: ya existe un material con ese SKU.\n", accion);
+    else if (strncmp(sqlca.sqlstate, "23503", 5) == 0)
+        printf("No se pudo %s: el almacen indicado no existe.\n", accion);
+    else if (strncmp(sqlca.sqlstate, "23514", 5) == 0)
+        printf("No se pudo %s: la cantidad no puede ser negativa.\n", accion);
+    else
+        printf("Error al %s [%.5s]: %s\n", accion, sqlca.sqlstate, sqlca.sqlerrm.sqlerrmc);
+    EXEC SQL ROLLBACK;
+    return 1;
+}
+
+static int conectar(void)
+{
+    EXEC SQL BEGIN DECLARE SECTION;
+    char destino[256];
+    char usuario[64];
+    char clave[64];
+    EXEC SQL END DECLARE SECTION;
+
+    snprintf(destino, sizeof destino, "tcp:postgresql://%s:%s/%s",
+             variable("DB_HOST", "localhost"), variable("DB_PORT", "5432"), variable("DB_NAME", "inventario"));
+    snprintf(usuario, sizeof usuario, "%s", variable("DB_USER", "inventario"));
+    snprintf(clave, sizeof clave, "%s", variable("DB_PASSWORD", ""));
+
+    EXEC SQL CONNECT TO :destino USER :usuario USING :clave;
+    if (sqlca.sqlcode < 0) {
+        printf("No se pudo conectar a la base de datos: %s\n", sqlca.sqlerrm.sqlerrmc);
+        return 0;
+    }
+    return 1;
+}
+
+static void listar_almacenes(void)
+{
+    EXEC SQL BEGIN DECLARE SECTION;
+    int id;
+    char nombre[101];
+    char ciudad[101];
+    EXEC SQL END DECLARE SECTION;
+
+    EXEC SQL DECLARE cur_almacenes CURSOR FOR
+        SELECT id, nombre, ciudad FROM almacenes ORDER BY id;
+
+    EXEC SQL OPEN cur_almacenes;
+    if (fallo("consultar los almacenes"))
+        return;
+
+    printf("Almacenes disponibles:\n");
+    for (;;) {
+        EXEC SQL FETCH cur_almacenes INTO :id, :nombre, :ciudad;
+        if (sqlca.sqlcode == ECPG_NOT_FOUND || fallo("leer los almacenes"))
+            break;
+        printf("  %d. %s (%s)\n", id, nombre, ciudad);
+    }
+    EXEC SQL CLOSE cur_almacenes;
+    EXEC SQL COMMIT;
+}
+
+static void listar_materiales(void)
+{
+    EXEC SQL BEGIN DECLARE SECTION;
+    int id;
+    char sku[21];
+    char nombre[101];
+    char unidad[21];
+    double cantidad;
+    char almacen[101];
+    char ubicacion[51];
+    short ind_ubicacion;
+    EXEC SQL END DECLARE SECTION;
+    int total = 0;
+
+    EXEC SQL DECLARE cur_materiales CURSOR FOR
+        SELECT m.id, m.sku, m.nombre, m.unidad, m.cantidad, a.nombre, m.ubicacion
+        FROM materiales m
+        JOIN almacenes a ON a.id = m.almacen_id
+        ORDER BY m.sku;
+
+    EXEC SQL OPEN cur_materiales;
+    if (fallo("consultar los materiales"))
+        return;
+
+    printf("\n%-4s %-8s %-24s %10s %-6s %-18s %s\n", "ID", "SKU", "Material", "Cantidad", "Unidad", "Almacen", "Ubicacion");
+    for (;;) {
+        EXEC SQL FETCH cur_materiales INTO :id, :sku, :nombre, :unidad, :cantidad, :almacen, :ubicacion :ind_ubicacion;
+        if (sqlca.sqlcode == ECPG_NOT_FOUND || fallo("leer los materiales"))
+            break;
+        printf("%-4d %-8s %-24s %10.2f %-6s %-18s %s\n", id, sku, nombre, cantidad, unidad, almacen,
+               ind_ubicacion < 0 ? "Sin ubicacion" : ubicacion);
+        total++;
+    }
+    EXEC SQL CLOSE cur_materiales;
+    EXEC SQL COMMIT;
+    printf("Total: %d materiales\n", total);
+}
+
+static void buscar_material(void)
+{
+    EXEC SQL BEGIN DECLARE SECTION;
+    char sku[21];
+    char nombre[101];
+    char unidad[21];
+    double cantidad;
+    char almacen[101];
+    char ubicacion[51];
+    short ind_ubicacion;
+    char actualizado[20];
+    EXEC SQL END DECLARE SECTION;
+
+    if (!leer_linea("SKU a buscar: ", sku, sizeof sku) || sku[0] == '\0') {
+        printf("Debes escribir un SKU.\n");
+        return;
+    }
+
+    EXEC SQL SELECT m.nombre, m.unidad, m.cantidad, a.nombre, m.ubicacion, to_char(m.actualizado_en, 'DD/MM/YYYY HH24:MI')
+        INTO :nombre, :unidad, :cantidad, :almacen, :ubicacion :ind_ubicacion, :actualizado
+        FROM materiales m
+        JOIN almacenes a ON a.id = m.almacen_id
+        WHERE m.sku = :sku;
+
+    if (sqlca.sqlcode == ECPG_NOT_FOUND) {
+        printf("No existe un material con el SKU %s.\n", sku);
+        EXEC SQL COMMIT;
+        return;
+    }
+    if (fallo("buscar el material"))
+        return;
+    EXEC SQL COMMIT;
+
+    printf("\nSKU:          %s\n", sku);
+    printf("Material:     %s\n", nombre);
+    printf("Cantidad:     %.2f %s\n", cantidad, unidad);
+    printf("Almacen:      %s\n", almacen);
+    printf("Ubicacion:    %s\n", ind_ubicacion < 0 ? "Sin ubicacion" : ubicacion);
+    printf("Actualizado:  %s\n", actualizado);
+}
+
+static void registrar_material(void)
+{
+    EXEC SQL BEGIN DECLARE SECTION;
+    char sku[21];
+    char nombre[101];
+    char unidad[21];
+    double cantidad;
+    int almacen_id;
+    char ubicacion[51];
+    short ind_ubicacion;
+    int nuevo_id;
+    EXEC SQL END DECLARE SECTION;
+    char texto[32];
+
+    printf("\nRegistrar material\n");
+    if (!leer_linea("SKU: ", sku, sizeof sku) || sku[0] == '\0') {
+        printf("El SKU es obligatorio.\n");
+        return;
+    }
+    if (!leer_linea("Nombre: ", nombre, sizeof nombre) || nombre[0] == '\0') {
+        printf("El nombre es obligatorio.\n");
+        return;
+    }
+    if (!leer_linea("Unidad (bulto, pieza, m3): ", unidad, sizeof unidad) || unidad[0] == '\0') {
+        printf("La unidad es obligatoria.\n");
+        return;
+    }
+    leer_linea("Cantidad: ", texto, sizeof texto);
+    if (!convertir_decimal(texto, &cantidad)) {
+        printf("La cantidad debe ser un numero.\n");
+        return;
+    }
+    listar_almacenes();
+    leer_linea("Numero de almacen: ", texto, sizeof texto);
+    if (!convertir_entero(texto, &almacen_id)) {
+        printf("El almacen debe ser un numero.\n");
+        return;
+    }
+    leer_linea("Ubicacion dentro del almacen (opcional): ", ubicacion, sizeof ubicacion);
+    ind_ubicacion = ubicacion[0] == '\0' ? -1 : 0;
+
+    EXEC SQL INSERT INTO materiales (sku, nombre, unidad, cantidad, almacen_id, ubicacion)
+        VALUES (:sku, :nombre, :unidad, :cantidad, :almacen_id, :ubicacion :ind_ubicacion);
+    if (fallo("registrar el material"))
+        return;
+
+    EXEC SQL SELECT id INTO :nuevo_id FROM materiales WHERE sku = :sku;
+    if (fallo("registrar el material"))
+        return;
+
+    EXEC SQL COMMIT;
+    printf("Material %s registrado con id %d.\n", sku, nuevo_id);
+}
+
+static void actualizar_material(void)
+{
+    EXEC SQL BEGIN DECLARE SECTION;
+    char sku[21];
+    char nombre[101];
+    double cantidad;
+    int almacen_id;
+    char ubicacion[51];
+    short ind_ubicacion;
+    EXEC SQL END DECLARE SECTION;
+    char texto[64];
+    char mensaje[128];
+
+    if (!leer_linea("SKU a actualizar: ", sku, sizeof sku) || sku[0] == '\0') {
+        printf("Debes escribir un SKU.\n");
+        return;
+    }
+
+    EXEC SQL SELECT nombre, cantidad, almacen_id, ubicacion
+        INTO :nombre, :cantidad, :almacen_id, :ubicacion :ind_ubicacion
+        FROM materiales
+        WHERE sku = :sku;
+
+    if (sqlca.sqlcode == ECPG_NOT_FOUND) {
+        printf("No existe un material con el SKU %s.\n", sku);
+        EXEC SQL COMMIT;
+        return;
+    }
+    if (fallo("consultar el material"))
+        return;
+    EXEC SQL COMMIT;
+    if (ind_ubicacion < 0)
+        ubicacion[0] = '\0';
+
+    printf("\nActualizando %s. Deja un campo vacio para conservar su valor.\n", nombre);
+
+    snprintf(mensaje, sizeof mensaje, "Nueva cantidad [%.2f]: ", cantidad);
+    leer_linea(mensaje, texto, sizeof texto);
+    if (texto[0] != '\0' && !convertir_decimal(texto, &cantidad)) {
+        printf("La cantidad debe ser un numero.\n");
+        return;
+    }
+
+    listar_almacenes();
+    snprintf(mensaje, sizeof mensaje, "Nuevo almacen [%d]: ", almacen_id);
+    leer_linea(mensaje, texto, sizeof texto);
+    if (texto[0] != '\0' && !convertir_entero(texto, &almacen_id)) {
+        printf("El almacen debe ser un numero.\n");
+        return;
+    }
+
+    snprintf(mensaje, sizeof mensaje, "Nueva ubicacion [%s] (escribe - para quitarla): ", ubicacion[0] ? ubicacion : "Sin ubicacion");
+    leer_linea(mensaje, texto, sizeof texto);
+    if (strcmp(texto, "-") == 0)
+        ubicacion[0] = '\0';
+    else if (texto[0] != '\0')
+        snprintf(ubicacion, sizeof ubicacion, "%.50s", texto);
+    ind_ubicacion = ubicacion[0] == '\0' ? -1 : 0;
+
+    EXEC SQL UPDATE materiales
+        SET cantidad = :cantidad,
+            almacen_id = :almacen_id,
+            ubicacion = :ubicacion :ind_ubicacion,
+            actualizado_en = NOW()
+        WHERE sku = :sku;
+    if (fallo("actualizar el material"))
+        return;
+
+    EXEC SQL COMMIT;
+    printf("Material %s actualizado.\n", sku);
+}
+
+static void eliminar_material(void)
+{
+    EXEC SQL BEGIN DECLARE SECTION;
+    char sku[21];
+    EXEC SQL END DECLARE SECTION;
+    char confirmacion[8];
+
+    if (!leer_linea("SKU a eliminar: ", sku, sizeof sku) || sku[0] == '\0') {
+        printf("Debes escribir un SKU.\n");
+        return;
+    }
+    leer_linea("Confirmas que quieres eliminarlo? (s/n): ", confirmacion, sizeof confirmacion);
+    if (strcmp(confirmacion, "s") != 0 && strcmp(confirmacion, "S") != 0) {
+        printf("Eliminacion cancelada.\n");
+        return;
+    }
+
+    EXEC SQL DELETE FROM materiales WHERE sku = :sku;
+    if (fallo("eliminar el material"))
+        return;
+
+    if (sqlca.sqlerrd[2] == 0) {
+        printf("No existe un material con el SKU %s.\n", sku);
+        EXEC SQL ROLLBACK;
+        return;
+    }
+
+    EXEC SQL COMMIT;
+    printf("Material %s eliminado.\n", sku);
+}
+
+int main(void)
+{
+    char opcion[8];
+
+    if (!conectar())
+        return 1;
+
+    printf("Material Tracker - Gestion de inventario\n");
+    printf("Conectado a PostgreSQL en %s\n", variable("DB_HOST", "localhost"));
+
+    for (;;) {
+        printf("\n1. Listar materiales\n");
+        printf("2. Buscar material por SKU\n");
+        printf("3. Registrar material\n");
+        printf("4. Actualizar material\n");
+        printf("5. Eliminar material\n");
+        printf("0. Salir\n");
+        if (!leer_linea("Opcion: ", opcion, sizeof opcion) || strcmp(opcion, "0") == 0)
+            break;
+
+        if (strcmp(opcion, "1") == 0)
+            listar_materiales();
+        else if (strcmp(opcion, "2") == 0)
+            buscar_material();
+        else if (strcmp(opcion, "3") == 0)
+            registrar_material();
+        else if (strcmp(opcion, "4") == 0)
+            actualizar_material();
+        else if (strcmp(opcion, "5") == 0)
+            eliminar_material();
+        else
+            printf("Opcion no valida.\n");
+    }
+
+    EXEC SQL DISCONNECT ALL;
+    printf("\nHasta luego.\n");
+    return 0;
+}

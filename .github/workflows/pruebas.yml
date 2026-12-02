@@ -1,0 +1,41 @@
+name: Pruebas en Docker
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  crud:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar el codigo
+        uses: actions/checkout@v4
+
+      - name: Levantar PostgreSQL en Docker
+        run: docker compose up -d --wait db
+
+      - name: Compilar el programa en Docker
+        run: docker compose build app
+
+      - name: Ejecutar la sesion de prueba CRUD
+        run: docker compose run --rm -T app < pruebas/sesion_crud.txt | tee salida.txt
+
+      - name: Verificar los resultados
+        run: |
+          grep -q "Total: 3 materiales" salida.txt
+          grep -q "Material BLK-15 registrado" salida.txt
+          grep -q "ya existe un material con ese SKU" salida.txt
+          grep -q "la cantidad no puede ser negativa" salida.txt
+          grep -q "el almacen indicado no existe" salida.txt
+          grep -q "Material BLK-15 actualizado" salida.txt
+          grep -q "Cantidad:     850.00 pieza" salida.txt
+          grep -q "No existe un material con el SKU NO-EXISTE" salida.txt
+          grep -q "Eliminacion cancelada" salida.txt
+          grep -q "Material BLK-15 eliminado" salida.txt
+          echo "Todas las verificaciones pasaron"
+
+      - name: Apagar los contenedores
+        if: always()
+        run: docker compose down -v
